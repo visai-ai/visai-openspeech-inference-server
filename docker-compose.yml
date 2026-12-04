@@ -1,6 +1,6 @@
 # docker compose --profile cpu up      (or --profile gpu; needs the NVIDIA Container Toolkit)
 # Configuration comes from the environment or a .env file next to this file (never commit it): SPEECH_API_KEY,
-# and MODEL_REPO + HF_TOKEN (automatic download, kept in the speech-models volume) or MODEL_DIR=/local-models/<dir>
+# and MODEL_REPO (automatic download, kept in the speech-models volume) or MODEL_DIR=/local-models/<dir>
 # (files you placed in ./models on the host, mounted read-only). The variables below are passed through (unset ones
 # keep the server's defaults); DEVICE, HOST, PORT and MODEL_CACHE are fixed by the images and this file.
 # The port is published on 127.0.0.1 only (BIND=0.0.0.0 to expose it): put a TLS reverse proxy in front for remote

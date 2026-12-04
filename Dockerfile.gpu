@@ -1,6 +1,6 @@
 # GPU image of the speech-to-text server. Build:   docker build -f Dockerfile.gpu -t speech-server:gpu .
 # Run (model from Hugging Face, see README.md):
-#   docker run --rm --gpus all -p 127.0.0.1:8000:8000 -e SPEECH_API_KEY -e HF_TOKEN -e MODEL_REPO=<owner>/<name> \
+#   docker run --rm --gpus all -p 127.0.0.1:8000:8000 -e SPEECH_API_KEY -e MODEL_REPO=<owner>/<name> \
 #       -v speech-models:/models speech-server:gpu
 FROM python:3.12-slim-bookworm
 

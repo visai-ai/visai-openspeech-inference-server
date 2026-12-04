@@ -1,7 +1,18 @@
+<div align="center">
+
 # Speech inference server
 
-A self-hosted speech-to-text server for ONNX speech models (FastConformer encoder with a CTC head and an attention
-decoder). It runs on CPU or NVIDIA GPU through ONNX Runtime and serves:
+Self-hosted speech-to-text over HTTP and WebSocket for ONNX speech models, on CPU or NVIDIA GPU.
+
+<a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+<a href="https://arxiv.org/abs/2611.41102"><img alt="Paper" src="https://img.shields.io/badge/arXiv-2611.41102-b31b1b?logo=arxiv&logoColor=white"></a>
+<a href="#model-files"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/Hugging%20Face-models-ffd21e?logo=huggingface&logoColor=ffd21e"></a>
+<a href="#installation-without-docker"><img alt="Python 3.10 to 3.12" src="https://img.shields.io/badge/python-3.10%20to%203.12-3776AB?logo=python&logoColor=white"></a>
+
+</div>
+
+It runs ONNX speech models (a FastConformer encoder with a CTC head and an attention decoder) through ONNX Runtime
+and serves:
 
 - `POST /v1/transcribe`: transcribe an uploaded audio file of any length (long files are cut at pauses into windows of
   up to 30 s);
@@ -9,7 +20,8 @@ decoder). It runs on CPU or NVIDIA GPU through ONNX Runtime and serves:
 - `GET /health`, `GET /help` (the full API, generated from what this server actually loaded) and `GET /demo` (a
   browser page for uploads, microphone recording and live streaming).
 
-The server ships no model weights. You need access to a model package (see [Model files](#model-files)).
+The server ships no model weights. It downloads a model package from Hugging Face on first start, or loads one you
+place yourself (see [Model files](#model-files)).
 
 The models this server was built for, their training and their benchmark results are described in the
 [technical report](https://arxiv.org/abs/2611.41102).
@@ -27,7 +39,7 @@ The models this server was built for, their training and their benchmark results
 ## Quick start (Docker)
 
 ```bash
-git clone <this repository's URL> speech-server
+git clone https://github.com/visai-ai/visai-openspeech-inference-server speech-server
 cd speech-server
 
 # CPU
@@ -36,10 +48,9 @@ docker build -f Dockerfile.cpu -t speech-server:cpu .
 docker build -f Dockerfile.gpu -t speech-server:gpu .
 
 export SPEECH_API_KEY="$(openssl rand -hex 24)"   # clients must send this key (at least 16 characters)
-export HF_TOKEN=hf_...                             # a Hugging Face read token with access to the model repository
 
 docker run --rm --gpus all -p 127.0.0.1:8000:8000 \
-  -e SPEECH_API_KEY -e HF_TOKEN -e MODEL_REPO=<owner>/<model-repo> \
+  -e SPEECH_API_KEY -e MODEL_REPO=VISAI-AI/visai-openspeech-offline-flash-preview \
   -v speech-models:/models speech-server:gpu
 ```
 
@@ -212,26 +223,32 @@ if a mode you asked for needs a graph that is not there.
 Offline packages (decoder / ctc) and streaming packages (ctc-stream / dec-stream and the live WebSocket) are separate:
 an offline package cannot stream. To serve both, give one of each (`MODEL_*` and `STREAM_MODEL_*`).
 
+The published packages, with setups, results and license on their model cards:
+
+| Package | Hugging Face repository | Set as |
+|---|---|---|
+| Offline (`decoder`, `ctc`) | [VISAI-AI/visai-openspeech-offline-flash-preview](https://huggingface.co/VISAI-AI/visai-openspeech-offline-flash-preview) | `MODEL_REPO` |
+| Streaming (`ctc-stream`, `dec-stream`) | [VISAI-AI/visai-openspeech-streaming-flash-preview](https://huggingface.co/VISAI-AI/visai-openspeech-streaming-flash-preview) | `STREAM_MODEL_REPO` |
+
 ### Option 1: automatic download from Hugging Face
 
-Set the repository and, for a private or gated repository, a read token:
+Set the repository. The model repositories are public, so no account or token is needed:
 
 ```bash
-export MODEL_REPO=<owner>/<model-repo>            # offline model (decoder / ctc)
-export STREAM_MODEL_REPO=<owner>/<streaming-repo>  # optional: streaming model
-export MODEL_REVISION=main                         # optional: branch, tag or commit to pin
-export HF_TOKEN=hf_...                             # needed only for private / gated repositories
-python -m speech_server serve                      # or the Docker command above
+export MODEL_REPO=VISAI-AI/visai-openspeech-offline-flash-preview           # offline model (decoder / ctc)
+export STREAM_MODEL_REPO=VISAI-AI/visai-openspeech-streaming-flash-preview  # optional: streaming model
+export MODEL_REVISION=main                                                  # optional: branch, tag or commit to pin
+python -m speech_server serve                                               # or the Docker command above
 ```
 
 The files are downloaded once into `MODEL_CACHE` (default `~/.cache/speech-server`; `/models` in the Docker images,
 which you should mount as a volume) under `<owner>@<repo>/` (`<owner>@<repo>@<revision>/` when a revision is
-pinned), and reused on later starts; an interrupted download resumes. You need read access to the repository on Hugging Face (accept its terms if it is gated, and create a
-read token at https://huggingface.co/settings/tokens). The token is read from the environment only (the variable is
-`HF_TOKEN`; `--hf-token-env` names another); it is never a command-line flag and never logged, and the server removes
-it from its own environment once the downloads are done. Without a token, `huggingface_hub` falls back to a login
-saved with `huggingface-cli login`, if there is one. Pin
-`MODEL_REVISION` to a commit for reproducible deployments.
+pinned), and reused on later starts; an interrupted download resumes. Pin `MODEL_REVISION` to a commit for
+reproducible deployments.
+
+To serve a copy kept in a private repository, also set `HF_TOKEN` to a read token. The token is read from the
+environment only (`--hf-token-env` names another variable); it is never a command-line flag and never logged, and the
+server removes it from its own environment once the downloads are done.
 
 ### Option 2: download and place the files yourself
 
@@ -239,9 +256,8 @@ saved with `huggingface-cli login`, if there is one. Pin
 
    ```bash
    pip install -U huggingface_hub
-   huggingface-cli login                       # once, if the repository is private or gated
-   huggingface-cli download <owner>/<model-repo> --local-dir ./models/offline
-   huggingface-cli download <owner>/<streaming-repo> --local-dir ./models/streaming   # optional
+   hf download VISAI-AI/visai-openspeech-offline-flash-preview --local-dir ./models/offline
+   hf download VISAI-AI/visai-openspeech-streaming-flash-preview --local-dir ./models/streaming   # optional
    ```
 
    or copy the files from wherever you received them. The result should look like:
@@ -343,7 +359,7 @@ serve --help` lists every flag.
 | `STREAM_MODEL_DIR` | `--stream-model` | | local streaming model directory |
 | `STREAM_MODEL_REPO`, `STREAM_MODEL_REVISION` | `--stream-model-repo`, `--stream-model-revision` | | streaming repository |
 | `MODEL_CACHE` | `--model-cache` | `~/.cache/speech-server` (`/models` in Docker) | download location |
-| `HF_TOKEN` | `--hf-token-env` (names the variable) | | Hugging Face read token |
+| `HF_TOKEN` | `--hf-token-env` (names the variable) | | Hugging Face read token, only for a private repository |
 | `DEVICE` | `--device` | `cuda` (`cpu` in the CPU image) | `cpu` or `cuda` |
 | `PRECISION` / `PRECISIONS` | `--precision` / `--precisions` | `fp16` on GPU if the package has fp16 graphs, else `fp32` | numeric precision (on CPU the default is fp32; fp16 asked for explicitly runs, but slowly) |
 | `MODE` / `MODES` | `--mode` / `--modes` | `decoder` | served modes, first is the default: `decoder`, `ctc`, `ctc-stream`, `dec-stream` |
