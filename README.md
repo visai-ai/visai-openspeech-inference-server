@@ -11,6 +11,9 @@ decoder). It runs on CPU or NVIDIA GPU through ONNX Runtime and serves:
 
 The server ships no model weights. You need access to a model package (see [Model files](#model-files)).
 
+The models this server was built for, their training and their benchmark results are described in the
+[technical report](https://arxiv.org/abs/2611.41102).
+
 - [Quick start (Docker)](#quick-start-docker)
 - [Deployment modes](#deployment-modes): Flash, Normal and Performance
 - [Word boost (custom vocabulary)](#word-boost-custom-vocabulary)
