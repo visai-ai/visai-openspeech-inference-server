@@ -25,7 +25,8 @@ ENGINE_KEYS = ["model", "device", "provider", "precision", "threads", "decode_th
                "batch_size", "max_batch_seconds", "decode_batch", "kv_budget_mb", "lang", "max_new_tokens",
                "max_seconds", "min_seconds", "len_alpha", "graph_opt", "encoder_graph", "itn", "pnc", "gpu_mem_limit_mb",
                "gpu_arena_shrink_every",
-               "timestamps", "lookahead", "endpoint_frames", "max_segment_frames", "word_boost"]
+               "timestamps", "lookahead", "endpoint_frames", "max_segment_frames", "word_boost", "align",
+               "align_max_mb"]
 EXTRA_KEYS = ("timed_segments", "token_times", "align_ok", "lookahead", "guards")   # keys present only when asked for
 STREAM_MODES = ("ctc-stream", "dec-stream")      # chunk-encoder modes: fp32, greedy, served from --stream-model
 
@@ -100,6 +101,13 @@ def engine_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--word-boost", action=argparse.BooleanOptionalAction, default=None,
                     help="per-request word boost (word_boost / boost / ctc_beam options; default on): loads what "
                     "boosting needs where the package has it; --no-word-boost refuses word_boost; env WORD_BOOST")
+    ap.add_argument("--align", action=argparse.BooleanOptionalAction, default=None,
+                    help="forced alignment of a given transcript (POST /v1/align, decoder and ctc modes): word and "
+                    "character times from the CTC head; default off; env ALIGN")
+    ap.add_argument("--align-max-mb", type=_num(float, 0, open_lo=True), help="working memory one alignment may use "
+                    "(the transcript's CTC log-probs over the audio plus the alignment table; default 1024): per 80 ms "
+                    "frame, 4 bytes per distinct token plus 2 bytes per token plus 21, so the longest audio it "
+                    "aligns in one pass depends on how much the transcript says")
     ap.add_argument("--api-key", help=argparse.SUPPRESS)
 
 
@@ -139,6 +147,7 @@ ENV_FLAGS = [
     (("serve",), "--model-name", "MODEL_NAME", "value"),
     (("serve",), "--share-encoder", "SHARE_ENCODER", "bool"),
     (("serve", "transcribe"), "--word-boost", "WORD_BOOST", "bool"),
+    (("serve",), "--align", "ALIGN", "bool"),
 ]
 
 
@@ -277,6 +286,7 @@ def cmd_transcribe(a) -> None:
         return
     cfg = resolve(a)
     cfg["word_boost"] = False                     # the local transcribe command takes no boost list: load nothing for it
+    cfg["align"] = False                          # nor an alignment request
     eng = make_engine(cfg)
     langs = [a.lang] * len(files) if a.lang else None
     for r in eng.transcribe_files(files, langs, pool_windows=a.pool_windows):
@@ -353,6 +363,9 @@ def serve_facts(engines: dict, modes: list, cfg: dict, a) -> dict:
             "max_body_mb": a.max_body_mb, "max_audio_seconds": a.max_audio_s, "max_streams": a.max_streams,
             "live_idle_seconds": a.ws_idle_s, "live_first_audio_seconds": a.ws_first_audio_s,
             "live_session_seconds": a.ws_session_max_s,
+            "align_modes": [m for m in modes if m in ("decoder", "ctc") and all(
+                getattr(e, "_align_why", "x") is None for (mm, _), e in engines.items() if mm.split(":")[0] == m)],
+            "align_max_text_kb": getattr(a, "align_max_text_kb", None),
             "word_boost_modes": [m for m in modes if all(getattr(e, "_boost_why", "x") is None
                                                           for (mm, _), e in engines.items()
                                                           if mm.split(":")[0] == m)]}
@@ -1080,6 +1093,168 @@ def cmd_serve(a) -> None:
             except OSError:
                 pass
 
+        def _align_post(self, u):
+            """POST /v1/align: multipart/form-data with an `audio` file part and a `text` part (UTF-8); query mode,
+            precision, level (word,char,token), punct. One alignment at a time per server (the engines' run lock)."""
+            from speech_server import align as alignlib, form
+            if not self._auth():
+                self.close_connection = True
+                self._send(401, {"error": "unauthorized"})
+                return self._drain()
+            try:                                      # validated before any of the body is read
+                q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()
+                     if k in ("mode", "precision", "level", "punct") and v}
+                modes_ok = facts["align_modes"]
+                if not modes_ok:
+                    raise ValueError("alignment is not available on this server")
+                mode = q.get("mode", modes_ok[0])
+                if mode not in modes_ok:
+                    raise ValueError(f"mode must be one of {modes_ok} for alignment")
+                precs = facts["precisions"][mode]
+                prec = q.get("precision", precs[0])
+                if prec not in precs:
+                    raise ValueError(f"precision must be one of {precs} for mode {mode}")
+                levels = alignlib.parse_levels(q.get("level"))
+                punct = usage._bool("punct", q["punct"]) if "punct" in q else False
+                form.boundary(self.headers.get("Content-Type"))
+            except ValueError as e:
+                self.close_connection = True
+                self._send(400, {"error": str(e)})
+                return self._drain()
+            eng = engines[(mode, prec)]
+            import tempfile
+            tmp = aud = None
+            spooled = [0]
+            try:
+                try:
+                    tmp = tempfile.NamedTemporaryFile(dir=a.tmp_dir, prefix="speech-upload-", delete=False)
+                except OSError:                       # spool disk full / unwritable
+                    raise SpoolFull() from None
+                try:
+                    n = self._body_to_file(tmp, spooled)
+                    try:
+                        tmp.close()                   # flushes the last chunk: a full disk can show up here
+                    except OSError:
+                        raise SpoolFull() from None
+                finally:
+                    try:
+                        tmp.close()                   # no-op after a good close; best effort on an error path
+                    except OSError:
+                        pass
+                if n <= 0:
+                    return self._send(400, {"error": "empty body"})
+                n_body = [spooled[0]]                 # the body file's spool bytes, given back once it is deleted
+                t0 = time.time()
+                try:
+                    sp = form.parts(tmp.name, self.headers.get("Content-Type"))
+                    if "audio" not in sp or "text" not in sp:
+                        raise form.FormError("the form needs an `audio` file part and a `text` part")
+                    text = form.read_text(tmp.name, sp["text"], int(a.align_max_text_kb * 1024))
+                    size = sp["audio"][1] - sp["audio"][0]
+                    if size <= 0:
+                        raise form.FormError("the audio part is empty")
+                    if n + size > spool.cap:          # body + the audio part's copy can never fit: not a retry
+                        return self._send(413, {"error": "too large", "detail": "the upload is too large for this "
+                                                "server to align (its body and audio copy exceed the spool limit)"})
+                    if not spool.take(size):          # the audio part's copy is spooled bytes too
+                        raise SpoolFull()
+                    spooled[0] += size
+                    try:
+                        aud = tempfile.NamedTemporaryFile(dir=a.tmp_dir, prefix="speech-upload-", delete=False)
+                    except OSError:
+                        raise SpoolFull() from None
+                    try:
+                        form.copy_part(tmp.name, sp["audio"], aud)
+                        aud.close()                   # flushes the last chunk: a full disk can show up here
+                    except OSError:                   # spool disk full / unwritable: the server's state, not the form
+                        raise SpoolFull() from None
+                    finally:
+                        try:
+                            aud.close()
+                        except OSError:
+                            pass
+                except form.FormError as e:
+                    return self._send(400, {"error": "bad form", "detail": str(e)[:300]})
+                finally:
+                    try:
+                        os.unlink(tmp.name)
+                        gone = True
+                    except FileNotFoundError:
+                        gone = True
+                    except OSError:                   # still on disk: keep it charged; the outer finally retries
+                        gone = False
+                    if gone:                          # the body file is gone: its spool bytes are free now
+                        spool.give(n_body[0])
+                        spooled[0] -= n_body[0]
+                        n_body[0] = 0
+                try:
+                    with decode_sem:
+                        x, held = decode_upload(aud.name, mode, a.max_audio_s, budget, a.decode_timeout_s)
+                except TooLong as e:
+                    return self._send(413, {"error": "too long", "detail": str(e)[:300]})
+                except InputError as e:
+                    return self._send(400, {"error": "InputError", "detail": str(e)[:300]})
+                except Busy as e:
+                    return self._send(503, {"error": "busy", "detail": (f"{e.args[0]}; retry shortly" if e.args else
+                                            "the server is holding as much audio as it can at once; retry "
+                                            "shortly")}, extra={"Retry-After": "5"})
+                finally:
+                    try:
+                        os.unlink(aud.name)
+                        gone = True
+                    except FileNotFoundError:
+                        gone = True
+                    except OSError:
+                        gone = False
+                    if gone and n_body[0] == 0:       # both files gone: every spooled byte is free again
+                        spool.give(spooled[0])
+                        spooled[0] = 0
+                try:
+                    dur = round(len(x) / 16000, 3)
+                    try:
+                        with run_lock:
+                            out = eng.align(x, text, punct=punct, levels=levels)
+                    except InputError as e:
+                        return self._send(400, {"error": "InputError", "detail": str(e)[:300]})
+                    except Exception as e:  # noqa: BLE001 (an engine failure: the type only, never its message)
+                        return self._send(500, {"error": type(e).__name__})
+                    del x
+                    self._send(200, {"mode": mode, "precision": prec, "audio_seconds": dur,
+                                     "seconds": round(time.time() - t0, 3), **out})
+                finally:
+                    budget.give(held)
+            except OverflowError:
+                self.close_connection = True
+                self._send(413, {"error": "too large"})
+            except EOFError:
+                self.close_connection = True
+                self._send(400, {"error": "truncated or malformed body"})
+            except SpoolFull:
+                self.close_connection = True
+                self._send(503, {"error": "busy", "detail": "the server is receiving as many uploads as it holds at "
+                                 "once; retry shortly"}, extra={"Retry-After": "5"})
+            except TimeoutError:
+                self.close_connection = True
+                try:
+                    self._send(408, {"error": "request body took too long"})
+                except OSError:
+                    pass
+            finally:
+                stuck = False
+                for f in (tmp, aud):
+                    if f is not None:
+                        try:
+                            os.unlink(f.name)
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            stuck = True
+                if stuck:                             # a spool file is still on disk: its bytes stay counted
+                    print(f"align: could not delete a spool file in {a.tmp_dir or 'the temp dir'}; its "
+                          f"{spooled[0]} bytes stay counted against --spool-max-mb", file=sys.stderr, flush=True)
+                else:
+                    spool.give(spooled[0])
+
         def _finish_post(self, ekey, slot, t0):
             if "error" in slot:
                 err = {"error": slot["error"], **({"detail": slot["detail"]} if "detail" in slot else {})}
@@ -1093,6 +1268,8 @@ def cmd_serve(a) -> None:
 
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
+            if u.path == "/v1/align":
+                return self._align_post(u)
             if u.path != "/v1/transcribe":
                 return self._send(404, {"error": "not found"})
             if not self._auth():
@@ -1367,6 +1544,8 @@ def main(argv=None) -> None:
                    "for decoding one upload (the decoder is killed past it; the request gets a 400)")
     s.add_argument("--decode-max", type=_num(int, 1), default=4, help="uploads decoded at once (each is decoded once, "
                    "whole, in its request's thread)")
+    s.add_argument("--align-max-text-kb", type=_num(float, 1), default=128.0, help="largest transcript POST "
+                   "/v1/align accepts, in KB of UTF-8 (default 128)")
     s.add_argument("--max-audio-s", type=_num(float, 1), default=3600.0, help="longest upload in seconds of audio "
                    "(>= 1; decoded to float32: ~230 MB per hour in memory while it is transcribed); longer: 413")
     s.add_argument("--inflight-audio-s", type=_num(float, 0, open_lo=True), default=7200.0, help="decoded audio the "

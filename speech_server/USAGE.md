@@ -143,6 +143,48 @@ curl -s -H "Authorization: Bearer $KEY" --data-binary @audio.wav \
 - `dec-stream` does not take word_boost yet. Modes that cannot boost with this server's model refuse it with 400 and
   the reason; the live section lists the modes that can.
 
+## Align a transcript (forced alignment)
+
+Give the server audio and its transcript, and it returns when each word and character is spoken:
+
+```
+curl -s -H "Authorization: Bearer $KEY" -F "audio=@audio.wav" -F "text=<transcript.txt" \
+  "https://HOST/v1/align?level=word,char"
+```
+
+- The request is `multipart/form-data` with two parts: `audio` (the audio file, any format the server decodes) and
+  `text` (the transcript, UTF-8, at most the server's `align_max_text_kb`). Query parameters: `mode` (`ctc` or
+  `decoder`: both use the same encoder and CTC head; the live section lists the modes that align), `precision`,
+  `level` (a comma list of `word`, `char`, `token`; default `word,char`) and `punct` (default `false`).
+- Only on a server started with `--align` (env `ALIGN=true`) and a model package with the CTC log-prob graph.
+- How it works: the transcript is split into the model's tokens; the audio is encoded in the same windows as a
+  transcription (up to 30 s each, cut at pauses) and the CTC head's probabilities of all windows are joined; one
+  Viterbi path then places every token in order. Long files align in one pass up to the server's `--align-max-mb` working memory (default 1024 MB; per
+  80 ms frame, 4 bytes per distinct token plus 2 bytes per token plus 21), so the duration that fits depends on how
+  much the transcript says. Split audio and transcript when the server reports this limit.
+- Times are in seconds from the start of the audio, at 80 ms resolution. The CTC head marks a token with a short
+  spike, so each token's span is stretched toward the next token's start, by at most 0.1 s per character it writes; a
+  longer pause stays a gap. A character's time is its share of its token's span (characters of one token are spread
+  evenly; Thai vowel and tone marks above or below a letter take that letter's time). Character times are meant for
+  highlighting, cutting and search: about +/- 0.1 s.
+- `words` are the transcript's whitespace-separated chunks (Thai written without spaces is one chunk per phrase).
+  Each has `text`, `char_start` / `char_end`, `start`, `end` and `aligned`. `chars` have `char`, `index`, `start`,
+  `end`, `aligned`; whitespace is left out. Offsets and `index` count Unicode code points of your `text` (a leading
+  byte-order mark is not counted; in JavaScript, which counts UTF-16 units, characters outside the Basic Multilingual
+  Plane such as emoji count twice). `tokens` (with `level=token`) have the token's piece, its character span, `start`,
+  `end`, `aligned` and `score`; a token with an empty span (`char_start` equal to `char_end`) is the model's
+  word-start marker, which it writes at the start of each word, so its time can come before the word's first sound.
+- `score` (0 to 1) is the mean probability the CTC head gives the transcript's tokens on their frames. Near 1: the
+  audio says what the transcript says. A low score, or many low token scores in one stretch, means the transcript
+  and the audio disagree there; the alignment still places every token, so check the score before trusting times.
+- Punctuation and symbols are not spoken: by default (`punct=false`) the transcript is aligned without them (also
+  inside abbreviations such as `ม.`; apostrophes and hyphens between letters stay), and each is returned as a
+  zero-length point at the end of the character before it (`aligned: false`). `punct=true` aligns them as written. Write numbers, abbreviations and English terms the way the model writes them
+  (its transcription output) for the best result.
+- Errors: 400 with the reason when the transcript is empty, has more tokens than the audio has 80 ms frames (it
+  cannot be this audio's transcript), or is longer than the server aligns in one pass, and for a malformed form;
+  413 for too long a file or too large an upload; 503 with `Retry-After` when the server is busy.
+
 ## Live streaming (WebSocket)
 
 `GET /stream` upgraded to a WebSocket (wss:// behind HTTPS), when the server has a streaming model (`live: on` below).

@@ -31,6 +31,7 @@ x-common: &common
     MODEL_NAME: ${MODEL_NAME:-}
     SHARE_ENCODER: ${SHARE_ENCODER:-true}
     WORD_BOOST: ${WORD_BOOST:-}
+    ALIGN: ${ALIGN:-}
   volumes:
     - speech-models:/models
     - ./models:/local-models:ro

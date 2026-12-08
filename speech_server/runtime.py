@@ -26,6 +26,9 @@ STREAM_MODES = ("ctc-stream", "dec-stream")      # the chunk encoder modes (fp32
 MODES = ("decoder", "ctc") + STREAM_MODES
 
 
+MAX_ALIGN_TOKENS = 100_000      # tokens one alignment request may have (bounds its response and work)
+
+
 class InputError(ValueError):
     """A request the engine refuses because of its own input or options (bad option value, stream too long, a
     feature this export lacks). Its message is ours and safe to return to the client (the server's `detail`)."""
@@ -242,7 +245,7 @@ class Engine:
                  timestamps: str = "none", lookahead: int | None = None, endpoint_frames: int = 8,
                  max_segment_frames: int = 375, rebase_frames: int = 7500, dec_format: str | None = None,
                  stream_share=None, enc_share=None, full_encoder: bool = False, word_boost: bool = True,
-                 boost_per_char: float | None = None):
+                 boost_per_char: float | None = None, align: bool = False, align_max_mb: float = 1024.0):
         import onnxruntime as ort
         if device not in ("cpu", "cuda"):
             raise ValueError(f"device {device!r}: cpu | cuda")
@@ -342,7 +345,8 @@ class Engine:
         # the full encoder graph (enc + enc_lens + ctc_ids) for decoder mode, and for ctc mode when it is shared or
         # asked for; the CTC-only graph (enc_lens + ctc_ids) otherwise
         # word boost in ctc mode needs CTC log-probs (ctc_lp on the encoder output), so the full encoder graph
-        if mode == "ctc" and word_boost and self._has(f"ctc_lp.{'fp32' if precision == 'int8' else precision}") \
+        # forced alignment (align) needs the same: the encoder output and ctc_lp
+        if mode == "ctc" and (word_boost or align) and self._has(f"ctc_lp.{'fp32' if precision == 'int8' else precision}") \
                 and any(self._has(f"{g}.{precision}") for g in (self.profile["encoder_graphs"] if encoder_graph == "auto"
                                                                  else [encoder_graph])):
             full_encoder = True
@@ -403,9 +407,22 @@ class Engine:
         self._ctc_lp = None
         lp_role = f"ctc_lp.{'fp32' if precision == 'int8' else precision}"
         if (self._has(lp_role) and mode == "decoder") or \
-                (word_boost and mode in ("ctc", "ctc-stream") and self._has(lp_role)):
+                (word_boost and mode in ("ctc", "ctc-stream") and self._has(lp_role)) or \
+                (align and mode == "ctc" and self._has(lp_role)):
             self._ctc_lp = self._session(lp_role, decode_threads or threads)
         self.token_timestamps = mode != "decoder" or self._ctc_lp is not None
+        # forced alignment of a given transcript (POST /v1/align): the encoder output (full graph) and ctc_lp
+        self.align_max_bytes = int(align_max_mb * 2 ** 20)
+        self._align_why = None
+        if not align:
+            self._align_why = "alignment is off on this server (start it with --align)"
+        elif mode not in ("decoder", "ctc"):
+            self._align_why = "alignment needs an offline mode (decoder or ctc)"
+        elif self._ctc_lp is None:
+            self._align_why = "alignment needs the ctc_lp graph, which this model package lacks"
+        elif not self.enc_full:
+            self._align_why = "alignment needs the full encoder graph, which this model package lacks"
+
         if mode in STREAM_MODES:
             self.v2 = False
         if mode not in ("ctc",) + STREAM_MODES:   # CTC and streaming modes never load the offline decoder graphs
@@ -484,6 +501,112 @@ class Engine:
         self.lock = enc_share.lock if (self.enc_shared and getattr(enc_share, "lock", None) is not None) \
             else threading.Lock()
         self.stats = Stats()
+
+    # ------------------------------------------------------------ forced alignment (POST /v1/align)
+    def align(self, x: np.ndarray, text: str, punct: bool = False, levels=("word", "char")) -> dict:
+        """Force-align `text` to mono float32 16 kHz audio `x` with the CTC head. The audio is cut into the same
+        windows as transcription (at most max_seconds each), each window is encoded and its CTC log-probabilities
+        computed; the windows' frames are joined in time order and one Viterbi path places every token of the
+        transcript. Returns word / char / token times in seconds (see align.py). InputError when alignment is not
+        available on this engine, the transcript is empty, has more tokens than the audio has frames, or is too long
+        to align in one pass (align_max_mb)."""
+        from speech_server import align as al
+        if self._align_why is not None:
+            raise InputError(self._align_why)
+        if not isinstance(text, str) or not text.strip():
+            raise InputError("the transcript is empty")
+        orig, view_map = text, None
+        if not punct:                           # align what is spoken: punctuation / symbols left out of the target
+            text, view_map = al.spoken_view(orig)
+            if not text.strip():
+                raise InputError("nothing to align: the transcript has only punctuation and symbols")
+        with self.lock:
+            t0 = time.perf_counter()
+            st = Stats()
+            try:
+                toks = al.tokenize(self.detok.sp, text)
+            except al.AlignError as e:
+                raise InputError(str(e)) from None
+            if len(toks) > MAX_ALIGN_TOKENS:
+                raise InputError(f"the transcript has {len(toks)} tokens; this server aligns at most "
+                                 f"{MAX_ALIGN_TOKENS} per request: split it")
+            keep = al.alignable(toks, text, self._ctc_row, punct)
+            rows = [self._ctc_row[toks[k]["id"]] for k in keep]
+            if not rows:
+                raise InputError("nothing to align: the transcript has no tokens the model's CTC head can write")
+            fs = 1.0 / self.spec.frames_per_second
+            need = al.min_frames(rows)
+            if need * fs > len(x) / audiolib.SR + self.max_seconds:   # hopeless even before encoding: say so early
+                raise InputError(f"the transcript needs at least {need} frames ({need * fs:.1f} s of audio) and the "
+                                 f"audio is {len(x) / audiolib.SR:.1f} s")
+            cuts = audiolib.windows(x, self.max_seconds, self.min_seconds,
+                                    cut_fn=self._ctc_cut if self.cut == "ctc" else None)
+            # Only blank and the transcript's CTC rows are kept from each window's output (the CTC graph returns every
+            # vocabulary row). Working memory, all allocated for `cap` frames (the most the windows can give) before
+            # any encoding: the kept log-probs (4 bytes x kept rows, blank included), two float64 time arrays (16
+            # bytes) and the Viterbi back-pointers (2 x tokens + 1 bytes), per frame; align_max_mb bounds the sum.
+            used = np.asarray([0, *dict.fromkeys(rows)], np.int64)
+            row_map = {int(r): i for i, r in enumerate(used)}
+            compact_rows = [row_map[r] for r in rows]
+            hop = self.spec.frontend.hop_length * self.spec.encoder.subsampling
+            cap = sum((b - a) // hop + 2 for a, b in cuts)     # at least the frames the windows can give
+            per_frame = 4 * len(used) + 16 + (2 * len(rows) + 1)
+            limit_msg = ("too long to align in one pass (audio length x transcript tokens over this server's limit): "
+                         "split the audio and its transcript into shorter parts")
+            if max(cap, need) * per_frame > self.align_max_bytes:  # over the limit before any encoding
+                raise InputError(limit_msg)
+            lp = np.empty((cap, len(used)), np.float32)
+            tstart, tend = np.empty(cap, np.float64), np.empty(cap, np.float64)
+            T = 0
+            for a, b in cuts:
+                enc, elen, _ = self._encode_host([x[a:b]], st)
+                n = int(elen[0])
+                if n <= 0:
+                    continue
+                full = self._ctc_lp.run(["ctc_logp"], {"enc": np.ascontiguousarray(enc[0:1, :n])})[0][0]
+                if T + n > cap:                     # the encoder gave more frames than its spec allows
+                    raise RuntimeError("encoder returned more frames than its window length allows")
+                lp[T:T + n] = full[:, used]
+                del full
+                ts = a / audiolib.SR + np.arange(n, dtype=np.float64) * fs
+                tstart[T:T + n] = np.minimum(ts, b / audiolib.SR)     # a padded last frame stays inside its window
+                tend[T:T + n] = np.minimum(ts + fs, b / audiolib.SR)
+                T += n
+            if T == 0:
+                raise InputError("the audio is too short to align")
+            lp, tstart, tend = lp[:T], tstart[:T], tend[:T]
+            if need > T:
+                raise InputError(f"the transcript needs at least {need} frames ({need * fs:.1f} s of audio) and the "
+                                 f"audio has {T} ({T * fs:.1f} s): is it the transcript of this audio?")
+            t1 = time.perf_counter()
+            first, last, ok = al.viterbi(lp, compact_rows)
+            st.decode_s += time.perf_counter() - t1
+            if not ok:
+                raise InputError("no alignment fits this audio and transcript")
+            al.token_times(toks, keep, first, last, lp, compact_rows, tstart, tend, text)
+            chars = al.char_times(text, toks) if "word" in levels or "char" in levels else None
+            if view_map is not None:            # back to the caller's text: offsets, and the dropped characters
+                chars = al.from_view(orig, view_map, chars, toks)
+                text = orig
+            out = {"ok": True, "frame_seconds": round(fs, 4), "windows": len(cuts),
+                   "score": round(float(np.mean([toks[k]["score"] for k in keep])), 4),
+                   "tokens_aligned": len(keep), "tokens_unaligned": len(toks) - len(keep)}
+            if "word" in levels:
+                out["words"] = al.word_times(text, chars)
+            if "char" in levels:
+                out["chars"] = chars
+            if "token" in levels:
+                out["tokens"] = [{"text": self.piece_text(t["id"]), "char_start": t["char_start"],
+                                  "char_end": t["char_end"],
+                                  "start": None if t["start"] is None else round(t["start"], 3),
+                                  "end": None if t["end"] is None else round(t["end"], 3),
+                                  "aligned": t["aligned"],
+                                  "score": None if t["score"] is None else round(t["score"], 4)} for t in toks]
+            st.windows += len(cuts)
+            st.audio_seconds += len(x) / audiolib.SR
+            st.wall_s = time.perf_counter() - t0
+            self.stats.add(st)
+            return out
 
     # ------------------------------------------------------------ streaming CTC (mode ctc-stream)
     def _init_stream(self, lookahead, threads):

@@ -16,6 +16,7 @@ and serves:
 
 - `POST /v1/transcribe`: transcribe an uploaded audio file of any length (long files are cut at pauses into windows of
   up to 30 s);
+- `POST /v1/align` (optional, `--align`): given audio and its transcript, the time of each word and character;
 - `GET /stream`: live transcription over a WebSocket (needs a streaming model package);
 - `GET /health`, `GET /help` (the full API, generated from what this server actually loaded) and `GET /demo` (a
   browser page for uploads, microphone recording and live streaming).
@@ -141,7 +142,8 @@ The encoder is the largest part of the model. When one server runs both the deco
   one streaming encoder. With `DECODES=greedy,beam`, the beam engine also reuses the greedy engine's encoder and the
   decoder graphs both open (with word boost on, greedy already holds beam's top-k graphs).
 - `--no-share-encoder` / `SHARE_ENCODER=false`: each mode loads its own encoder (CTC uses the lighter CTC-only graph,
-  unless word boost is on and the package has the `ctc_lp` graph: boosted CTC needs the full encoder's output).
+  unless word boost or alignment (`--align`) is on and the package has the `ctc_lp` graph: both need the full
+  encoder's output).
   Uses about one more encoder's worth of memory (measured on an A100 at fp16: about 1.8 GB for decoder + CTC shared,
   2.5 GB unshared); CTC is a little faster.
 
@@ -374,6 +376,7 @@ serve --help` lists every flag.
 | `MAX_STREAMS` | `--max-streams` | `4` | concurrent live WebSocket sessions |
 | `MODEL_NAME` | `--model-name` | `model` | name reported by `/health` |
 | `WORD_BOOST` | `--word-boost` / `--no-word-boost` | `true` | accept per-request `word_boost` lists |
+| `ALIGN` | `--align` / `--no-align` | `false` | serve `POST /v1/align` (forced alignment of a given transcript; decoder and ctc modes) |
 
 Other limits are flags with safe defaults (see `--help`): upload size (`--max-body-mb`, 1024 MB), audio length
 (`--max-audio-s`, 1 h), decoded audio held at once (`--inflight-audio-s`), time-outs and WebSocket pacing.
@@ -389,6 +392,9 @@ Full reference: `GET /help` on a running server (Markdown; `?format=json` for JS
   (`auto`, `th`, `en`, `zh`), `itn`, `pnc`, `timestamps` (`none`, `segment`, `token`), `lookahead` (streaming modes).
   The response has `text`, the per-window `segments`, `audio_seconds` and timing. Invalid values are a 400 with the
   reason; too long a file is a 413; a busy server is a 503 with `Retry-After`.
+- `POST /v1/align` (with `--align`): `multipart/form-data` with an `audio` file and its `text` transcript; returns
+  word and character times (and token times with `level=token`) from the CTC head, plus a `score` that shows how
+  well the transcript matches the audio. See [Align a transcript](speech_server/USAGE.md#align-a-transcript-forced-alignment).
 - `GET /stream`: WebSocket. The first message is `{"type": "start", "key": "<key>", "lookahead": 4}` (or send the key
   in the `Authorization` header of the upgrade); then binary 16 kHz mono 16-bit PCM frames at up to twice real time;
   the server sends `partial` messages as text appears, and a `final` message after `{"type": "stop"}`, an idle period

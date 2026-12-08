@@ -86,7 +86,7 @@ PUBLIC_FACTS = ("modes", "default_mode", "precisions", "default_precision", "dec
                 "langs", "defaults", "timestamps_by_mode", "decode", "live", "live_modes", "max_stream_seconds",
                 "max_body_mb",
                 "max_audio_seconds", "max_streams", "live_idle_seconds", "live_first_audio_seconds",
-                "live_session_seconds", "word_boost_modes", "stats")
+                "live_session_seconds", "word_boost_modes", "stats", "align_modes", "align_max_text_kb")
 
 
 def _values(name: str, facts: dict, mode: str | None = None):
@@ -301,7 +301,12 @@ def help_json(facts: dict) -> dict:
                                                                             "?format=json for this form)",
                       "GET /demo": "browser demo page", "GET /stream": "WebSocket: live streaming (CTC, or the "
                                                                        "streaming decoder preview; see docs)"}
-    auth = "Authorization: Bearer <key> on POST /v1/transcribe, GET /v1/check and the /stream start message"
+    posts = "POST /v1/transcribe"
+    if facts.get("align_modes"):
+        endpoints["POST /v1/align"] = ("multipart/form-data with audio and UTF-8 text parts; query parameters: mode, "
+                                        "precision, level=word,char,token and punct=true|false")
+        posts += ", POST /v1/align"
+    auth = f"Authorization: Bearer <key> on {posts}, GET /v1/check and the /stream start message"
     if facts.get("stats"):
         endpoints["GET /stats"] = "serving counters for tuning; numbers only (API key required)"
         auth = auth.replace(" and the /stream", ", GET /stats and the /stream")
@@ -337,6 +342,9 @@ def examples(facts: dict) -> list[str]:
     if "ctc" in facts["modes"]:
         ex.append('curl -s -H "Authorization: Bearer $KEY" --data-binary @audio.wav '
                   '"https://HOST/v1/transcribe?mode=ctc&timestamps=token"')
+    if facts.get("align_modes"):
+        ex.append('curl -s -H "Authorization: Bearer $KEY" -F "audio=@audio.wav" -F "text=<transcript.txt" '
+                  '"https://HOST/v1/align?level=word,char"')
     if "ctc-stream" in facts["modes"] and facts.get("lookaheads"):
         ex.append('curl -s -H "Authorization: Bearer $KEY" --data-binary @audio.wav '
                   f'"https://HOST/v1/transcribe?mode=ctc-stream&lookahead={facts["lookaheads"][0]}"')
@@ -384,6 +392,9 @@ def help_markdown(facts: dict) -> str:
     wbm = s.get("word_boost_modes") or []
     lines.append(f"- word boost: {', '.join(wbm) if wbm else 'off'}" + (" (up to 500 phrases per request, 100 on a "
                  "live stream; 50 characters each)" if wbm else ""))
+    alm = s.get("align_modes") or []
+    lines.append(f"- forced alignment (POST /v1/align): {', '.join(alm) if alm else 'off'}" + (
+        f" (transcripts up to {s.get('align_max_text_kb'):g} KB)" if alm and s.get("align_max_text_kb") else ""))
     cap = (f"; ctc-stream / live CTC: at most {s.get('max_stream_seconds')} s per stream"
            if s.get("max_stream_seconds") is not None else "")
     lines.append(f"- upload limits: {s.get('max_body_mb')} MB, {s.get('max_audio_seconds')} s of audio{cap}")
